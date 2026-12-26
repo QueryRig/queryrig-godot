@@ -302,17 +302,13 @@ func is_enabled() -> bool:
 # ---------------------------------------------------------------- config
 
 # Precedence (spec §2.1): built-in defaults < res://queryrig.json
-# < user://queryrig.json < environment / command line.
+# < queryrig.json beside an exported desktop game < user://queryrig.json
+# < environment / command line.
 func _resolve_config(overrides: Dictionary) -> Dictionary:
 	var cfg := _DEFAULTS.duplicate()
-	for path in ["res://queryrig.json", "user://queryrig.json"]:
-		var f := FileAccess.open(path, FileAccess.READ)
-		if f:
-			var parsed = JSON.parse_string(f.get_as_text())
-			if parsed is Dictionary:
-				for k in parsed:
-					if cfg.has(k):  # unknown fields ignored (forward compat)
-						cfg[k] = parsed[k]
+	var beside := OS.has_feature("template") and OS.has_feature("pc")  # exported, and desktop
+	for path in _config_paths(beside, OS.get_executable_path(), OS.get_name()):
+		_apply_config_file(cfg, path)
 	for pair in [["QUERYRIG_API_KEY", "api_key"], ["QUERYRIG_ENDPOINT", "endpoint"], ["QUERYRIG_ENABLED", "enabled"]]:
 		if OS.has_environment(pair[0]):
 			cfg[pair[1]] = OS.get_environment(pair[0])
@@ -324,6 +320,46 @@ func _resolve_config(overrides: Dictionary) -> Dictionary:
 		cfg[k] = overrides[k]
 	cfg["enabled"] = _parse_enabled(cfg["enabled"])
 	return cfg
+
+
+static func _config_paths(beside: bool, executable: String, os_name: String) -> Array[String]:
+	var paths: Array[String] = ["res://queryrig.json"]
+	if beside:
+		var dir := executable.get_base_dir()
+		if os_name == "macOS" and dir.ends_with(".app/Contents/MacOS"):
+			dir = dir.get_base_dir().get_base_dir().get_base_dir()  # what holds the .app
+		paths.append(dir.path_join("queryrig.json"))
+	paths.append("user://queryrig.json")
+	return paths
+
+
+# Merge one settings file into cfg. The key and endpoint are one setting: a file
+# that names either replaces both, so two files can never be mixed into the
+# address of a project neither meant. A file that cannot be understood may have
+# named another project, so it clears them as well.
+static func _apply_config_file(cfg: Dictionary, path: String) -> void:
+	if not FileAccess.file_exists(path):
+		return
+	var bytes := FileAccess.get_file_as_bytes(path)
+	# Windows editors can save UTF-16, always with a byte order mark.
+	var utf16 := bytes.slice(0, 2) in [PackedByteArray([0xFF, 0xFE]), PackedByteArray([0xFE, 0xFF])]
+	var json := JSON.new()
+	var error := json.parse(bytes.get_string_from_utf16() if utf16 else bytes.get_string_from_utf8())
+	if error != OK or not json.data is Dictionary:
+		var reason := "line %d: %s" % [json.get_error_line() + 1, json.get_error_message()] if error != OK else "not an object"
+		push_error("QueryRig: %s is not valid JSON (%s); telemetry is off unless a later source sets both api_key and endpoint" % [path, reason])
+		cfg["api_key"] = ""
+		cfg["endpoint"] = ""
+		return
+	var parsed: Dictionary = json.data
+	if parsed.has("api_key") or parsed.has("endpoint"):
+		if not parsed.has_all(["api_key", "endpoint"]) and not (str(cfg["api_key"]) + str(cfg["endpoint"])).is_empty():
+			push_warning("QueryRig: %s sets only one of api_key and endpoint; they belong together, so the other is not taken from an earlier settings file" % path)
+		cfg["api_key"] = ""
+		cfg["endpoint"] = ""
+	for k in parsed:
+		if cfg.has(k):  # unknown fields ignored (forward compat)
+			cfg[k] = parsed[k]
 
 
 ## Why `url` cannot be an ingest endpoint, or "" if it can: HTTPS to any host,

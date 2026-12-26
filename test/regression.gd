@@ -86,6 +86,7 @@ func _initialize() -> void:
 	rig.free()
 	_test_control_characters()
 	_test_calls_before_start()
+	_test_settings_files()
 	quit(0 if failures == 0 else 1)
 
 
@@ -199,3 +200,44 @@ func _test_calls_before_start() -> void:
 	check(names.size() == 1001 and names[0] == "session_start" and names[1] == "early_5" and names[-1] == "early_1004",
 		"early events are capped, dropping the oldest")
 	_discard(rig)
+
+
+func _test_settings_files() -> void:
+	var script = load("res://addons/queryrig/queryrig.gd")
+	check(script._config_paths(false, "C:/Games/Game/Game.exe", "Windows") == ["res://queryrig.json", "user://queryrig.json"],
+		"no file beside the executable in the editor, or off desktop")
+	for case in [
+		["C:/Games/Game/Game.exe", "Windows", "C:/Games/Game/queryrig.json"],
+		["/opt/game/game.x86_64", "Linux", "/opt/game/queryrig.json"],
+		["/Applications/My Game.app/Contents/MacOS/My Game", "macOS", "/Applications/queryrig.json"],
+		["/opt/game/game", "macOS", "/opt/game/queryrig.json"],
+	]:
+		check(script._config_paths(true, case[0], case[1]) == ["res://queryrig.json", case[2], "user://queryrig.json"],
+			"exported on %s: the file beside the game comes between the other two" % case[1])
+
+	var base := {"api_key": "k1", "endpoint": "https://one.example/v1/events", "enabled": "remote"}
+	var full := '{"api_key": "k2", "endpoint": "https://two.example/v1/events", "note": "é"}'
+	var bom8 := PackedByteArray([0xEF, 0xBB, 0xBF])
+	var bom16 := PackedByteArray([0xFF, 0xFE])
+	for case in [
+		["plain file", full.to_utf8_buffer(), "k2", "https://two.example/v1/events", "remote"],
+		["UTF-8 with a byte order mark", bom8 + full.to_utf8_buffer(), "k2", "https://two.example/v1/events", "remote"],
+		["UTF-16 with a byte order mark", bom16 + full.to_utf16_buffer(), "k2", "https://two.example/v1/events", "remote"],
+		["only a switch", '{"enabled": false}'.to_utf8_buffer(), "k1", "https://one.example/v1/events", false],
+		["a key without an endpoint", '{"api_key": "k2"}'.to_utf8_buffer(), "k2", "", "remote"],
+		["an endpoint without a key", '{"endpoint": "https://two.example/v1/events"}'.to_utf8_buffer(), "", "https://two.example/v1/events", "remote"],
+		["broken JSON", (full.trim_suffix("}") + ",").to_utf8_buffer(), "", "", "remote"],
+		["not an object", "[]".to_utf8_buffer(), "", "", "remote"],
+		["empty file", PackedByteArray(), "", "", "remote"],
+	]:
+		var path := "user://regression-queryrig.json"
+		var f := FileAccess.open(path, FileAccess.WRITE)
+		f.store_buffer(case[1])
+		f.close()
+		var cfg := base.duplicate()
+		script._apply_config_file(cfg, path)
+		check(cfg == {"api_key": case[2], "endpoint": case[3], "enabled": case[4]}, "settings file, %s" % case[0])
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+	var untouched := base.duplicate()
+	script._apply_config_file(untouched, "user://regression-queryrig.json")
+	check(untouched == base, "settings file, missing")
