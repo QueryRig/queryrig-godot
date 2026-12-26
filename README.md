@@ -61,10 +61,19 @@ same machine has unrelated ids in different games. If you pass your own id,
 prefer an opaque account id over a name or email address, and if your game is
 played by children, send only pseudonymous ids (see the QueryRig terms).
 
+Scripts that run before the SDK, such as an autoload listed above it, can call
+`set_player_id` and `track` right away. The id applies from `session_start` on,
+and up to 1,000 events are held in memory with their original time until the SDK
+starts. They are dropped if it turns out to be off.
+
 `session_id`, `player_id`, `platform`, `build_version`, `timestamp`, and
 `event_id` are stamped automatically (explicit values in the properties
 dictionary win). `session_start` / `session_end` events are emitted for you,
 with a 30-minute idle rollover.
+
+A window close request only saves pending events. The session ends when the game
+really exits, so with `auto_accept_quit` off you can ask "Really quit?" and
+carry on if the player cancels.
 
 ### Your fields, your names
 
@@ -109,11 +118,26 @@ endpoint must use `https://` (plain `http://` is allowed only for loopback
 addresses, for local development). With a key but no usable endpoint, the SDK
 logs one error at startup and stays off for that run.
 
-Resolution order: built-in defaults < `res://queryrig.json` <
-`user://queryrig.json` < `QUERYRIG_API_KEY` / `QUERYRIG_ENDPOINT` /
-`QUERYRIG_ENABLED` env vars (or `--queryrig-*=` user args). Promote the same
-binary from dev to playtest by shipping a different `queryrig.json` — never by
-rebuilding.
+Settings are read from these places, and later ones win:
+
+1. built-in defaults
+2. `res://queryrig.json`, packed into the build
+3. `queryrig.json` beside the game: the folder of the executable or, on macOS,
+   the folder that holds the `.app`. Exported Windows, Linux, and macOS builds
+   only, not the editor.
+4. `user://queryrig.json`
+5. `QUERYRIG_API_KEY` / `QUERYRIG_ENDPOINT` / `QUERYRIG_ENABLED` env vars (or
+   `--queryrig-*=` user args)
+
+Promote the same binary from dev to playtest by putting a different
+`queryrig.json` beside it — never by rebuilding. macOS can run a freshly
+downloaded app from a temporary folder until the player moves it, and the file
+beside it is not found then.
+
+A file that sets `api_key` or `endpoint` must set both: it replaces the pair from
+earlier files and never mixes with it. A file with only other settings, such as
+`{"enabled": false}`, leaves the pair alone. A file that is not valid JSON logs
+one error with its path, and the SDK stays off unless a later place sets both.
 
 `enabled` is `true`, `false`, or `"remote"` (default):
 
@@ -163,6 +187,18 @@ How the SDK reacts when it cannot deliver:
 | 403 from the edge (plain HTTP, or a path outside the ingest API) | Logs one error naming the endpoint and stops delivery until the game restarts. Queued events are kept. |
 | Endpoint host does not resolve (the project is deleted, or paused while clients kept sending) | Treated as a network error: keeps events on disk and backs off (5 s doubling to 5 min). |
 
+### Upgrading to 0.2.3
+
+- A `queryrig.json` beside an exported desktop game now takes effect. Earlier
+  versions ignored it, so check that no old copy ships with your build.
+- A settings file with only one of `api_key` and `endpoint` no longer borrows
+  the other from another file, and an invalid file turns the SDK off instead of
+  being skipped.
+- `session_end` is sent when the game exits, not on the window close request.
+- An id from `set_player_id` is kept when you call `init()` again.
+- Batches that 0.2.2 saved to disk with control characters in their text are
+  repaired and delivered.
+
 ### Upgrading to 0.2.0
 
 - `endpoint` is now required with `api_key` and must use `https://` off
@@ -196,5 +232,6 @@ covers delivery and stamping (including the hashed player id), an outage (zero
 loss, zero duplicates after disk-queue replay), an edge 403 treated as
 permanent without losing the batch, an unresolvable host backed off as a
 network error (live and at cold start), inert startup with a missing or
-non-HTTPS endpoint, the remote kill switch in both directions, and hard-off
-silence. It runs against QueryRig's SDK test server, which is not public.
+non-HTTPS endpoint, the remote kill switch in both directions, hard-off
+silence, control characters in new and saved events, cancelled and real quits,
+and an autoload that runs before the SDK. It runs against QueryRig's SDK test server, which is not public.
