@@ -42,6 +42,8 @@ func _initialize() -> void:
 	_test_remote_kill_switch()
 	_test_upload_401_stops_collection()
 	_test_shutdown_cancels_upload()
+	_test_cancelled_quit()
+	_test_real_quit()
 	_test_hard_off_is_silent()
 	_test_bad_endpoint_is_inert()
 	_test_blocked_host_cold_start()
@@ -351,6 +353,64 @@ func _test_shutdown_cancels_upload() -> void:
 	_req("POST", "/__harness/mode", '{"events":"ok"}')
 
 
+func _test_cancelled_quit() -> void:
+	# A close request is not a quit: the game may ask the player and carry on.
+	var config := _hard_on_config()
+	config["enabled"] = "remote"
+	var polls := _config_request_count()
+	_rig.init(config)
+	_wait_until(func(): return _config_request_count() > polls)
+	_drain_queue()
+	var session := String(_rig.get("_session_id"))
+	_req("POST", "/__harness/mode", '{"events":"unavailable"}')
+	_rig.track("before_request", {})
+	root.propagate_notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
+	_check((_rig.get("_queue") as Array).is_empty() and _queue_file_count() > 0, "cancelled quit: pending events are saved on the request")
+	_check(_rig.is_enabled() and String(_rig.get("_session_id")) == session, "cancelled quit: tracking and the session go on")
+
+	_req("POST", "/__harness/mode", '{"events":"ok"}')
+	_rig.track("after_request", {})
+	OS.delay_msec(200)
+	_rig.set("_next_drain_ms", 0)  # a refused attempt above may have started a backoff
+	_drain_queue()
+	_check(not _row_named("before_request").is_empty() and _row_named("after_request").get("session_id", "") == session,
+		"cancelled quit: events from before and after arrive")
+	_check(_session_ends(session) == 0, "cancelled quit: no session_end is sent")
+	polls = _config_request_count()
+	var timer: Timer = _rig.get("_gate_timer")
+	if timer:
+		timer.timeout.emit()
+	_check(_wait_until(func(): return _config_request_count() > polls, 2.0), "cancelled quit: the gate is still polled")
+
+	_rig.init(config)  # ends the session, then delivers what the shutdown saved
+	_drain_queue()
+	_check(_session_ends(session) == 1, "cancelled quit: the real end sends one session_end")
+
+
+func _test_real_quit() -> void:
+	# The same close request in a real process, with auto_accept_quit on and off.
+	for mode in ["accept", "ask"]:
+		var expected := ["quit_before_request", "quit_after_request"]
+		if mode == "ask":
+			expected.append("quit_carried_on")
+		_rig.shutdown()
+		_req("POST", "/__harness/reset", "{}")
+		OS.set_environment("QUERYRIG_API_KEY", "test-key")
+		OS.set_environment("QUERYRIG_ENDPOINT", _harness + "/v1/events")
+		var code := OS.execute(OS.get_executable_path(), ["--headless", "--path", ProjectSettings.globalize_path("res://"),
+			"-s", "res://test/quit.gd", "--", mode])
+		OS.unset_environment("QUERYRIG_API_KEY")
+		OS.unset_environment("QUERYRIG_ENDPOINT")
+		_rig.init(_hard_on_config())  # same project: picks up what the process left on disk
+		for i in range(5):
+			_rig.flush()
+			OS.delay_msec(200)
+		var missing := expected.filter(func(n): return _row_named(n).is_empty())
+		_check(code == 0 and missing.is_empty(), "quit (%s): the process ends and every event arrives" % mode)
+		_check(_session_ends(String(_row_named("quit_before_request").get("session_id", "none"))) == 1,
+			"quit (%s): exactly one session_end" % mode)
+
+
 func _test_hard_off_is_silent() -> void:
 	# init() first: it flushes the PREVIOUS instance's session_end before the
 	# hard-off config takes effect. Reset after, so the log starts clean.
@@ -417,6 +477,22 @@ func _row_named(event_name: String) -> Dictionary:
 		if r["properties"].get("event_name", "") == event_name:
 			return r["properties"]
 	return {}
+
+
+# Flush until everything pending is delivered. Each flush sends one saved batch,
+# and earlier tests may have left several.
+func _drain_queue() -> void:
+	_rig.flush()
+	OS.delay_msec(200)
+	_wait_until(func() -> bool:
+		_rig.flush()
+		OS.delay_msec(100)
+		return _queue_file_count() == 0, 10.0)
+
+
+func _session_ends(session: String) -> int:
+	return _req("GET", "/__harness/rows")["json"].filter(func(r):
+		return r["properties"].get("event_name", "") == "session_end" and r["properties"]["session_id"] == session).size()
 
 
 func _state() -> Dictionary:

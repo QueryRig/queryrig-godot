@@ -165,7 +165,10 @@ func _notification(what: int) -> void:
 			if not _inert:
 				_post_job("flush")
 		NOTIFICATION_WM_CLOSE_REQUEST:
-			shutdown()
+			# Only a request: the game may ask the player and carry on. Save now,
+			# in case it ends badly; the real end is _exit_tree.
+			if not _inert:
+				_persist_queue()
 
 
 func _exit_tree() -> void:
@@ -446,9 +449,16 @@ func _worker_loop() -> void:
 				_do_gate_check()
 
 
+func _do_flush() -> void:
+	_persist_queue()
+	if not _quitting:
+		_drain_disk_one()
+
+
 # Persist immutable events in spec-sized batches before any send attempt.
 # Configured queue caps and storage failures remain limits on durability.
-func _do_flush() -> void:
+# Runs on the worker, and on the main thread when the window is asked to close.
+func _persist_queue() -> void:
 	_queue_mutex.lock()
 	var events: Array = _queue
 	_queue = []
@@ -457,10 +467,6 @@ func _do_flush() -> void:
 	_queue_mutex.unlock()
 	if dropped > 0:
 		push_warning("QueryRig: memory queue overflowed; dropped %d oldest events" % dropped)
-	if events.is_empty():
-		_drain_disk_one()
-		return
-
 	var lines: Array[String] = []
 	for line in events:
 		lines.append(line)
@@ -473,8 +479,6 @@ func _do_flush() -> void:
 				_queue.pop_front()
 				_dropped_overflow += 1
 			_queue_mutex.unlock()
-	if not _quitting:
-		_drain_disk_one()
 
 
 static func _split_batches(lines: Array[String]) -> Array:
