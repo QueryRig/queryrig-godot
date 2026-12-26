@@ -19,6 +19,7 @@ const SDK_VERSION := "0.2.2"
 const MAX_BATCH_EVENTS := 500
 const FLUSH_MAX_BYTES := 200_000  # headroom under the 256 KB payload cap
 const MEMORY_QUEUE_MAX := 10_000
+const EARLY_EVENTS_MAX := 1_000
 const SESSION_GAP_MS := 30 * 60 * 1000
 const GATE_POLL_S := 300.0
 const BACKOFF_BASE_MS := 5_000
@@ -42,6 +43,13 @@ var _QUEUE_DIR := "user://queryrig/queue"
 var _config: Dictionary = {}
 var _booted := false
 var _inert := true  # no api_key or hard-off: track() is a no-op, zero network
+var _ended := false  # shut down: calls are ignored, not held for the next start
+
+# Events tracked before the first start, by scripts that run before this one
+# (main thread only). init() queues them, or drops them if the SDK stays off.
+var _early: Array[Dictionary] = []
+var _early_since_ms := 0
+var _early_dropped := 0
 
 # Session state (main thread only).
 var _session_id := ""
@@ -49,6 +57,7 @@ var _session_start_ms := 0
 var _last_event_ms := 0
 var _sampled_in := true
 var _player_id := ""
+var _game_player_id := ""  # from set_player_id(); wins over the device id
 
 # Memory queue (shared with worker thread; guard with _queue_mutex).
 var _queue: Array = []
@@ -104,6 +113,7 @@ func init(overrides: Dictionary = {}) -> void:
 		return
 	_config = _resolve_config(overrides)
 	_booted = true
+	_ended = false
 
 	# NOTE: `enabled` is bool OR the String "remote"; GDScript errors on
 	# String == bool comparisons, so always type-check before comparing.
@@ -112,6 +122,7 @@ func init(overrides: Dictionary = {}) -> void:
 		# Hard-off (or unconfigured): zero network calls, verifiable with a
 		# packet capture. track() drops immediately.
 		_inert = true
+		_drop_early()
 		return
 	# A key needs its own project's endpoint, over HTTPS (spec §2.2). Without
 	# one the SDK is just as inert, so a bad config never spins on retries.
@@ -119,6 +130,7 @@ func init(overrides: Dictionary = {}) -> void:
 	if not problem.is_empty():
 		push_error("QueryRig: %s; telemetry is off for this run" % problem)
 		_inert = true
+		_drop_early()
 		return
 	_inert = false
 	_quitting = false
@@ -134,7 +146,7 @@ func init(overrides: Dictionary = {}) -> void:
 	_QUEUE_DIR = _DATA_DIR + "/queue"
 
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(_QUEUE_DIR))
-	_player_id = _default_player_id()
+	_player_id = _default_player_id() if _game_player_id.is_empty() else _game_player_id
 	_gate_enabled = _load_cached_gate() if enabled is String else true
 	_dormant = not _gate_enabled
 
@@ -156,7 +168,14 @@ func init(overrides: Dictionary = {}) -> void:
 	if enabled is String:
 		_post_job("gate")
 
-	_start_session()
+	# The session began when the game first tracked something.
+	_start_session(_now_ms() if _early.is_empty() else _early_since_ms)
+	if _sampled_in and _collecting():
+		for ev in _early:
+			_enqueue(_stamp(ev))
+		if _early_dropped > 0:
+			push_warning("QueryRig: more than %d events before the start; dropped %d oldest events" % [EARLY_EVENTS_MAX, _early_dropped])
+	_drop_early()
 
 
 func _notification(what: int) -> void:
@@ -181,6 +200,8 @@ func shutdown() -> void:
 	if not _on_main_thread():
 		push_error("QueryRig: shutdown must run on the main thread")
 		return
+	_ended = true
+	_drop_early()
 	if _inert or not _booted or _quitting:
 		_booted = false
 		return
@@ -231,6 +252,9 @@ func track_fields(props: Dictionary) -> void:
 	if not _on_main_thread():
 		push_error("QueryRig: tracking must run on the main thread")
 		return
+	if not _booted and not _ended:
+		_hold_early(props)
+		return
 	if _inert or _quitting or not _collecting():
 		return
 	_maybe_rollover_session()
@@ -242,12 +266,14 @@ func track_fields(props: Dictionary) -> void:
 			push_warning("QueryRig: invalid event properties discarded")
 
 
-## Override the default (device-derived) player id.
+## Override the default (device-derived) player id. Can be called before the SDK
+## has started, for example from an autoload listed above it.
 func set_player_id(id: String) -> void:
 	if not _on_main_thread():
 		push_error("QueryRig: set_player_id must run on the main thread")
 		return
 	_player_id = id
+	_game_player_id = id
 
 
 ## Force an immediate flush (asynchronous — returns at once).
@@ -326,16 +352,16 @@ static func _parse_enabled(v) -> Variant:
 
 # ---------------------------------------------------------------- sessions
 
-func _start_session() -> void:
+func _start_session(at_ms: int) -> void:
 	_session_id = _uuid4()
-	_session_start_ms = _now_ms()
-	_last_event_ms = _session_start_ms
+	_session_start_ms = at_ms
+	_last_event_ms = _now_ms()
 	# Per-session sampling (spec §3.8): decide once so sampled-in sessions
 	# are complete and funnels stay coherent.
 	var rate := clampf(float(_config["sample_rate"]), 0.0, 1.0)
 	_sampled_in = (hash(_session_id) & 0x7fffffff) % 10_000 < int(rate * 10_000)
 	if _sampled_in and _collecting():
-		_enqueue(_stamp({"event_name": "session_start"}))
+		_enqueue(_stamp({"event_name": "session_start", "timestamp": at_ms}))
 
 
 func _end_session() -> void:
@@ -347,10 +373,34 @@ func _end_session() -> void:
 
 func _maybe_rollover_session() -> void:
 	if _last_event_ms > 0 and _now_ms() - _last_event_ms > SESSION_GAP_MS:
-		_start_session()
+		_start_session(_now_ms())
 
 
 # ---------------------------------------------------------------- queueing
+
+# Before the start there is no config, session, or device id yet. Keep a snapshot
+# with what is known now; init() stamps the rest.
+func _hold_early(props: Dictionary) -> void:
+	if not _valid_json(props):
+		push_warning("QueryRig: invalid event properties discarded")
+		return
+	var ev := props.duplicate(true)
+	if _early.is_empty():
+		_early_since_ms = _now_ms()
+	if not ev.has("timestamp"):
+		ev["timestamp"] = _now_ms()
+	if not ev.has("player_id") and not _game_player_id.is_empty():
+		ev["player_id"] = _game_player_id
+	_early.append(ev)
+	if _early.size() > EARLY_EVENTS_MAX:
+		_early.pop_front()
+		_early_dropped += 1
+
+
+func _drop_early() -> void:
+	_early.clear()
+	_early_dropped = 0
+
 
 # Stamp everything at enqueue time (spec §3.3) so retries can't change the
 # event. Explicit values in props win over SDK defaults.

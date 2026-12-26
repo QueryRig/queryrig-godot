@@ -85,6 +85,7 @@ func _initialize() -> void:
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(rig._DATA_DIR))
 	rig.free()
 	_test_control_characters()
+	_test_calls_before_start()
 	quit(0 if failures == 0 else 1)
 
 
@@ -115,3 +116,86 @@ func _test_control_characters() -> void:
 	check(rig._queue[1].contains('{"k\\u0001":["v\\u000b","\\\\v","\\\\\\u000b"]}'),
 		"nested keys and values are escaped, and a backslash before a v is left alone")
 	rig.free()
+
+
+# Settings for a real start that never touches the network: nothing is flushed
+# before shutdown(), and shutdown() only writes to disk.
+func _offline_config(changes: Dictionary = {}) -> Dictionary:
+	var config := {"api_key": "regression", "endpoint": "http://127.0.0.1:9/v1/events", "enabled": true,
+		"flush_interval_s": 999, "gate_poll_interval_s": 999, "flush_max_events": 99999}
+	config.merge(changes, true)
+	return config
+
+
+# Stop a started rig and delete everything it wrote.
+func _discard(rig: Node) -> void:
+	rig.shutdown()
+	if rig._DATA_DIR != "user://queryrig":
+		for file in DirAccess.get_files_at(rig._QUEUE_DIR):
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(rig._QUEUE_DIR + "/" + file))
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(rig._QUEUE_DIR))
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(rig._DATA_DIR))
+	rig.free()
+
+
+func _names(rig: Node) -> Array:
+	return rig._queue.map(func(line): return JSON.parse_string(line).get("event_name", ""))
+
+
+func _test_calls_before_start() -> void:
+	var script = load("res://addons/queryrig/queryrig.gd")
+	var rig = script.new()
+	var nested := {"score": 1}
+	rig.track("early_first", {"nested": nested})
+	nested["score"] = 99
+	rig.track("early_invalid", {"number": NAN})
+	rig.set_player_id("studio-42")
+	rig.track("early_second")
+	OS.delay_msec(50)
+	var started: int = rig._now_ms()
+	rig.init(_offline_config())
+	rig.track("after_start")
+	check(_names(rig) == ["session_start", "early_first", "early_second", "after_start"],
+		"events tracked before the start are sent after session_start, in order")
+	var events: Array = rig._queue.map(func(line): return JSON.parse_string(line))
+	check(events.all(func(ev): return ev["player_id"] == "studio-42"), "a player id set before the start is on every event, session_start included")
+	check(events.all(func(ev): return ev["session_id"] == rig._session_id), "early events belong to the first session")
+	check(events.size() == 4 and events[1]["timestamp"] <= started - 50 and events[0]["timestamp"] <= events[1]["timestamp"]
+		and events[1]["nested"]["score"] == 1, "early events keep the time and the values they were tracked with")
+
+	rig.shutdown()
+	rig.track("after_shutdown")
+	rig.init(_offline_config())
+	check(_names(rig) == ["session_start"], "events tracked after shutdown are ignored, not saved up")
+	check(rig._player_id == "studio-42", "a player id set by the game survives a restart of the SDK")
+	_discard(rig)
+
+	rig = script.new()
+	rig.set_player_id("")
+	rig.init(_offline_config())
+	check(rig._player_id == rig._default_player_id(), "an empty early player id leaves the default")
+	_discard(rig)
+
+	for off in [{"enabled": false}, {"api_key": ""}, {"endpoint": ""}]:
+		rig = script.new()
+		rig.track("early")
+		rig.init(_offline_config(off))
+		check(rig._inert and rig._queue.is_empty() and rig._DATA_DIR == "user://queryrig", "early events are dropped without disk use when off: %s" % off)
+		rig.init(_offline_config())
+		check(_names(rig) == ["session_start"], "early events dropped by an off start do not come back: %s" % off)
+		_discard(rig)
+
+	rig = script.new()
+	rig.track("early")
+	rig.init(_offline_config({"sample_rate": 0.0}))
+	check(rig._queue.is_empty(), "early events follow the session's sampling decision")
+	_discard(rig)
+
+	rig = script.new()
+	for i in range(1005):
+		rig.track("early_%d" % i)
+	rig.init(_offline_config())
+	var names := _names(rig)
+	check(names.size() == 1001 and names[0] == "session_start" and names[1] == "early_5" and names[-1] == "early_1004",
+		"early events are capped, dropping the oldest")
+	_discard(rig)

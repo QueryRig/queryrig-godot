@@ -44,6 +44,7 @@ func _initialize() -> void:
 	_test_shutdown_cancels_upload()
 	_test_cancelled_quit()
 	_test_real_quit()
+	_test_early_autoload()
 	_test_hard_off_is_silent()
 	_test_bad_endpoint_is_inert()
 	_test_blocked_host_cold_start()
@@ -395,20 +396,80 @@ func _test_real_quit() -> void:
 			expected.append("quit_carried_on")
 		_rig.shutdown()
 		_req("POST", "/__harness/reset", "{}")
-		OS.set_environment("QUERYRIG_API_KEY", "test-key")
-		OS.set_environment("QUERYRIG_ENDPOINT", _harness + "/v1/events")
-		var code := OS.execute(OS.get_executable_path(), ["--headless", "--path", ProjectSettings.globalize_path("res://"),
-			"-s", "res://test/quit.gd", "--", mode])
-		OS.unset_environment("QUERYRIG_API_KEY")
-		OS.unset_environment("QUERYRIG_ENDPOINT")
-		_rig.init(_hard_on_config())  # same project: picks up what the process left on disk
-		for i in range(5):
-			_rig.flush()
-			OS.delay_msec(200)
+		var code := _run_child(["--path", ProjectSettings.globalize_path("res://"), "-s", "res://test/quit.gd", "--", mode])
+		_deliver_leftovers()
 		var missing := expected.filter(func(n): return _row_named(n).is_empty())
 		_check(code == 0 and missing.is_empty(), "quit (%s): the process ends and every event arrives" % mode)
 		_check(_session_ends(String(_row_named("quit_before_request").get("session_id", "none"))) == 1,
 			"quit (%s): exactly one session_end" % mode)
+
+
+func _test_early_autoload() -> void:
+	# A game whose own autoload runs before QueryRig and uses it right away.
+	_rig.shutdown()
+	_req("POST", "/__harness/reset", "{}")
+	var data_dir := String(_rig.get("_DATA_DIR"))
+	var code := _run_early_game()
+	_deliver_leftovers()
+	var early := _row_named("early_autoload")
+	_check(code == 0 and early.get("player_id", "") == "game-7", "early autoload: its event arrives with the id it set")
+	var starts: Array = _req("GET", "/__harness/rows")["json"].filter(func(r):
+		return r["properties"].get("event_name", "") == "session_start" and r["properties"]["session_id"] == early.get("session_id", "none"))
+	_check(starts.size() == 1 and starts[0]["properties"]["player_id"] == "game-7", "early autoload: session_start carries that id too")
+
+	# The last known gate answer is off: nothing early may reach the disk.
+	_rig.shutdown()
+	_deliver_leftovers()
+	_rig.shutdown()
+	_remove_tree(String(_rig.get("_QUEUE_DIR")))
+	_req("POST", "/__harness/reset", "{}")
+	_req("POST", "/__harness/keys", '{"key":"test-key","disabled":true}')
+	var f := FileAccess.open(data_dir + "/gate.json", FileAccess.WRITE)
+	f.store_string('{"enabled":false}')
+	f.close()
+	code = _run_early_game()
+	_check(code == 0 and _queue_file_count() == 0 and _events_request_count() == 0, "early autoload: dropped when the gate is off")
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(data_dir + "/gate.json"))
+	_req("POST", "/__harness/reset", "{}")
+
+
+# Runs a small project with the plugin as its second autoload. The project has
+# this one's name, so both share user data and a queue.
+func _run_early_game() -> int:
+	var dir := "user://queryrig/early_game"
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(dir))
+	var files := {
+		"project.godot": 'config_version=5\n[application]\nconfig/name="%s"\nrun/main_scene="res://main.tscn"\n' % ProjectSettings.get_setting("application/config/name")
+			+ '[autoload]\nEarly="*res://early.gd"\nQueryRig="*res://queryrig.gd"\n',
+		"main.tscn": '[gd_scene format=3]\n[node name="Main" type="Node"]\n',
+		"early.gd": 'extends Node\n\nfunc _ready() -> void:\n\tQueryRig.set_player_id("game-7")\n\tQueryRig.track("early_autoload")\n'
+			+ '\tawait get_tree().create_timer(0.5).timeout\n\tget_tree().quit()\n',
+		"queryrig.gd": FileAccess.get_file_as_string("res://addons/queryrig/queryrig.gd"),
+	}
+	for name in files:
+		var f := FileAccess.open(dir + "/" + name, FileAccess.WRITE)
+		f.store_string(files[name])
+		f.close()
+	var code := _run_child(["--path", ProjectSettings.globalize_path(dir)])
+	_remove_tree(dir)
+	return code
+
+
+# Runs another Godot process whose QueryRig autoload is configured from the
+# environment with the test key. Returns its exit code.
+func _run_child(args: Array) -> int:
+	OS.set_environment("QUERYRIG_API_KEY", "test-key")
+	OS.set_environment("QUERYRIG_ENDPOINT", _harness + "/v1/events")
+	var code := OS.execute(OS.get_executable_path(), ["--headless"] + args)
+	OS.unset_environment("QUERYRIG_API_KEY")
+	OS.unset_environment("QUERYRIG_ENDPOINT")
+	return code
+
+
+# Starts the SDK for the same project as _run_child, to send what it left queued.
+func _deliver_leftovers() -> void:
+	_rig.init(_hard_on_config())
+	_drain_queue()
 
 
 func _test_hard_off_is_silent() -> void:
