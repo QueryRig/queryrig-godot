@@ -377,7 +377,7 @@ func _enqueue(ev: Dictionary) -> void:
 	if not _valid_json(ev):
 		push_warning("QueryRig: invalid event discarded")
 		return
-	var line := JSON.stringify(ev)
+	var line := _escape_controls(JSON.stringify(ev))
 	if line.to_utf8_buffer().size() + 2 > FLUSH_MAX_BYTES:
 		push_warning("QueryRig: oversized event discarded")
 		return
@@ -628,8 +628,17 @@ func _drain_disk_one() -> void:
 	var lines: Array[String] = []
 	for line in text.split("\n"):
 		if not line.strip_edges().is_empty():
-			lines.append(line)
+			lines.append(_escape_controls(line))  # 0.2.2 and earlier saved them raw
 	if lines.is_empty():
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+		return
+	var parts := _split_batches(lines)
+	if parts.size() > 1:
+		# Escaping made a saved batch too long for one request: save it again in
+		# parts. A crash in between only resends, as below.
+		for part in parts:
+			if not _spill_to_disk(part):
+				return
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
 		return
 	match _send_batch(lines):
@@ -860,6 +869,27 @@ func _uuid4() -> String:
 
 static func _now_ms() -> int:
 	return int(Time.get_unix_time_from_system() * 1000.0)
+
+
+# JSON.stringify leaves most control characters raw and writes U+000B as "\v".
+# Neither is valid JSON, and the server refuses the whole batch over one of them.
+# This works on serialized text, so it also repairs lines already on disk.
+static func _escape_controls(line: String) -> String:
+	if line.strip_escapes().length() != line.length():  # rare, so checked first
+		for code in range(1, 0x20):  # a String cannot hold U+0000
+			line = line.replace(char(code), "\\u%04x" % code)
+	if not line.contains("\\v"):
+		return line
+	# Step over whole escapes, so the "v" after an escaped backslash stays.
+	var out := ""
+	var from := 0
+	var at := line.find("\\")
+	while at != -1:
+		if line.substr(at + 1, 1) == "v":
+			out += line.substr(from, at - from) + "\\u000b"
+			from = at + 2
+		at = line.find("\\", at + 2)
+	return out + line.substr(from)
 
 
 static func _valid_json(value: Variant, depth: int = 0) -> bool:

@@ -84,4 +84,34 @@ func _initialize() -> void:
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(rig._QUEUE_DIR))
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(rig._DATA_DIR))
 	rig.free()
+	_test_control_characters()
 	quit(0 if failures == 0 else 1)
+
+
+# A rig that collects into memory only: started by hand, so no worker thread,
+# no timers, and no network.
+func _collecting_rig() -> Node:
+	var rig = load("res://addons/queryrig/queryrig.gd").new()
+	rig._booted = true
+	rig._inert = false
+	rig._config = rig._DEFAULTS.duplicate()
+	rig._config["enabled"] = true
+	rig._config["flush_max_events"] = 99999
+	rig._session_id = "session"
+	rig._last_event_ms = rig._now_ms()
+	return rig
+
+
+func _test_control_characters() -> void:
+	var rig := _collecting_rig()
+	var every := ""
+	var escaped := ""
+	for code in range(1, 0x20):
+		every += char(code)
+		escaped += {8: "\\b", 9: "\\t", 10: "\\n", 12: "\\f", 13: "\\r"}.get(code, "\\u%04x" % code)
+	rig.track_fields({"text": every})
+	check(rig._queue[0].contains('"text":"%s"' % escaped), "every control character is written as a JSON escape")
+	rig.track_fields({"outer": {"k" + char(1): ["v" + char(11), "\\v", "\\" + char(11)]}})
+	check(rig._queue[1].contains('{"k\\u0001":["v\\u000b","\\\\v","\\\\\\u000b"]}'),
+		"nested keys and values are escaped, and a backslash before a v is left alone")
+	rig.free()

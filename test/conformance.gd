@@ -33,6 +33,8 @@ func _initialize() -> void:
 	root.add_child(_rig)
 
 	_test_delivery_and_stamping()
+	_test_control_characters()
+	_test_saved_control_characters()
 	_test_slow_fallback()
 	_test_outage_no_loss()
 	_test_edge_forbidden_is_permanent()
@@ -107,6 +109,57 @@ func _test_delivery_and_stamping() -> void:
 
 	var reqs: Array = _req("GET", "/__harness/requests")["json"]
 	_check(String(reqs[0]["userAgent"]).begins_with("queryrig-godot/"), "wire: User-Agent identifies the SDK")
+
+
+func _test_control_characters() -> void:
+	# The server parses strictly, so one badly escaped string would cost the
+	# whole batch.
+	OS.delay_msec(200)
+	var before: int = _state()["rows"]
+	_rig.track("control_before", {})
+	_rig.track("control_text", {"text": "a" + char(1) + char(11) + char(31) + "b", "k" + char(2): "\\v"})
+	_rig.track("control_after", {})
+	_rig.flush()
+	_check(_wait_for_rows(before + 3), "control characters: the whole batch is accepted")
+	var props := _row_named("control_text")
+	_check(props.get("text", "") == "a" + char(1) + char(11) + char(31) + "b" and props.get("k" + char(2), "") == "\\v",
+		"control characters: values and keys arrive unchanged")
+	_check(not FileAccess.file_exists(String(_rig.get("_DATA_DIR")) + "/rejected.ndjson"),
+		"control characters: nothing is set aside as rejected")
+
+
+func _test_saved_control_characters() -> void:
+	# A batch saved by 0.2.2 or earlier: control characters raw, U+000B as "\v".
+	OS.delay_msec(200)
+	var before: int = _state()["rows"]
+	var ids := ["0b8f5c1e-0000-4000-8000-000000000001", "0b8f5c1e-0000-4000-8000-000000000002"]
+	var now := int(Time.get_unix_time_from_system() * 1000.0)
+	var queue_dir := String(_rig.get("_QUEUE_DIR"))
+	var f := FileAccess.open(queue_dir + "/%d_saved.ndjson" % (now - 1000), FileAccess.WRITE)
+	f.store_string('{"event_id":"%s","timestamp":%d,"event_name":"saved_bad","text":"a%sb\\vc\\\\v"}\n' % [ids[0], now - 1000, char(1)]
+		+ '{"event_id":"%s","timestamp":%d,"event_name":"saved_good"}' % [ids[1], now - 1000])
+	f.close()
+	_rig.flush()
+	_check(_wait_for_rows(before + 2), "saved batch: one written by an older version is delivered")
+	var rows: Array = _req("GET", "/__harness/rows")["json"]
+	var stored := rows.map(func(r): return r["event_id"])
+	_check(ids[0] in stored and ids[1] in stored, "saved batch: event ids are unchanged")
+	_check(_row_named("saved_bad").get("text", "") == "a" + char(1) + "b" + char(11) + "c\\v",
+		"saved batch: the text is repaired, not stripped")
+
+	# Escaping makes text longer. A saved batch that no longer fits one request
+	# goes out in several.
+	OS.delay_msec(200)
+	before = _state()["rows"]
+	f = FileAccess.open(queue_dir + "/%d_saved.ndjson" % now, FileAccess.WRITE)
+	for i in range(100):
+		f.store_string('{"event_id":"0b8f5c1e-0000-4000-8000-%012d","timestamp":%d,"text":"%s"}\n' % [100 + i, now, char(1).repeat(1000)])
+	f.close()
+	for i in range(8):
+		_rig.flush()
+		OS.delay_msec(200)
+	_check(_wait_for_rows(before + 100), "saved batch: one that outgrows a request is delivered in parts")
+	_check(int(_state()["duplicates"]) == 0 and _queue_file_count() == 0, "saved batch: sent once, nothing left on disk")
 
 
 func _test_slow_fallback() -> void:
@@ -356,6 +409,14 @@ func _check(cond: bool, label: String) -> void:
 	else:
 		printerr("  FAIL  " + label)
 		_failures += 1
+
+
+# Properties of the stored event with this name, or {}.
+func _row_named(event_name: String) -> Dictionary:
+	for r in _req("GET", "/__harness/rows")["json"]:
+		if r["properties"].get("event_name", "") == event_name:
+			return r["properties"]
+	return {}
 
 
 func _state() -> Dictionary:
