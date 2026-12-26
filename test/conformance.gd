@@ -399,7 +399,10 @@ func _test_real_quit() -> void:
 		var code := _run_child(["--path", ProjectSettings.globalize_path("res://"), "-s", "res://test/quit.gd", "--", mode])
 		_deliver_leftovers()
 		var missing := expected.filter(func(n): return _row_named(n).is_empty())
-		_check(code == 0 and missing.is_empty(), "quit (%s): the process ends and every event arrives" % mode)
+		# When a close request ends the game, Godot 4.2 itself exits with 1. The
+		# helper exits with 3 if it never got to quit.
+		var ended: bool = code == 0 or (mode == "accept" and code == 1)
+		_check(ended and missing.is_empty(), "quit (%s): the process ends and every event arrives" % mode)
 		_check(_session_ends(String(_row_named("quit_before_request").get("session_id", "none"))) == 1,
 			"quit (%s): exactly one session_end" % mode)
 
